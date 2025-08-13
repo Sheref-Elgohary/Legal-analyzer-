@@ -1,0 +1,26 @@
+# ⚖️ Legal Document Analyzer
+
+A fast, offline Python tool to analyze legal documents (TXT/PDF).  
+It extracts **dates**, **parties (heuristic EN/AR)**, **clauses/sections**, **top keywords**, and generates an **extractive summary**. Optionally, it creates a **Markdown report** and a **JSON** output.
+
+---
+
+## ✨ Features
+- TXT/PDF support (via `pdfminer.six`)
+- Regex-based date extraction (EN/AR formats)
+- Heuristic party detection (EN/AR)
+- Clause/section detection (Clause/Article/Section, المادة/البند, numeric headers)
+- Top keywords (compact EN/AR stopwords + Arabic normalization)
+- Extractive summary (keyword-weighted sentence scoring)
+- Optional **Markdown** report and **JSON** export
+
+---
+
+## 🛠 Installation
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# macOS/Linux:
+source .venv/bin/activate
+
+pip install -r requirements.txt

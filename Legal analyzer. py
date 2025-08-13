@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+Legal Document Analyzer
+-----------------------
+Reads a legal document (TXT or PDF) and extracts:
+- Dates
+- Parties (basic heuristics EN/AR)
+- Clauses/Articles
+- Top keywords (EN/AR)
+- Extractive summary
+Generates an optional Markdown report.
+
+No internet or external models required.
+"""
+
+from __future__ import annotations
+import argparse
+import re
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import List, Dict, Tuple
+
+# PDF extraction
+try:
+    from pdfminer.high_level import extract_text as pdf_extract_text
+except Exception:
+    pdf_extract_text = None
+
+# ---------------------------
+# Arabic normalization utils
+# ---------------------------
+AR_DIACRITICS = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]")
+def normalize_ar(s: str) -> str:
+    # remove diacritics, unify alef/ya/ta marbuta
+    s = AR_DIACRITICS.sub("", s)
+    s = re.sub("[إأآا]", "ا", s)
+    s = s.replace("ى", "ي").replace("ئ", "ي").replace("ؤ", "و").replace("ة", "ه")
+    return s
+
+# ---------------------------
+# Stopwords (compact lists)
+# ---------------------------
+EN_STOP = set("""
+a an the and or if in on at to for from by with of into over under than then that this these those
+is am are was were be been being it its itself as not no nor but so very can could should would
+do does did doing have has had having you your yours he him his she her hers they them their theirs
+we us our ours i me my mine what which who whom whose where when why how via about between within
+per such same other more most many much few each every any some only also out up down off again
+before after during above below across further once here there
+""".split())
+
+AR_STOP = set(map(normalize_ar, """
+في على الى من عن مع او ان انما انني انه انها انهم انكما انتم انت انا نحن هو هي هم هن كما كما
+لكن بل ثم كذلك ايضا جدا قد لم لن لما لو لعل لولا حتى حيث هناك هنا هذا هذه ذلك تلك الذين التي
+الذي اللواتي اللاتي اللذان اللتان الذين اللتين كان كانت يكون يكونون تكون تكونون تم قد تمّ
+اي كل بعض اكثر اقل دون غير بين خلال ضد لدى لدي وذلك والتي والذي الى ان اذا اما اما
+""".split()))
+
+# ---------------------------
+# Basic helpers
+# ---------------------------
+def read_text(path: Path) -> str:
+    if path.suffix.lower() == ".txt":
+        return path.read_text(encoding="utf-8", errors="ignore")
+    elif path.suffix.lower() == ".pdf":
+        if pdf_extract_text is None:
+            raise RuntimeError("pdfminer.six is not installed. Install from requirements.txt")
+        return pdf_extract_text(str(path)) or ""
+    else:
+        raise ValueError("Unsupported file type. Use .txt or .pdf")
+
+# ---------------------------
+# Extraction routines
+# ---------------------------
+DATE_PATTERNS = [
+    r"\b\d{4}-\d{2}-\d{2}\b",               # 2025-08-09
+    r"\b\d{2}/\d{2}/\d{4}\b",               # 09/08/2025
+    r"\b\d{1,2}-\d{1,2}-\d{4}\b",           # 9-8-2025
+    r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},\s*\d{4}\b", # Aug 9, 2025
+    r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},\s*\d{4}\b",
+    r"\b(?:يناير|فبراير|مارس|ابريل|أبريل|مايو|يونيو|يوليو|اغسطس|أغسطس|سبتمبر|اكتوبر|أكتوبر|نوفمبر|ديسمبر)\s+\d{1,2},?\s*\d{4}\b",
+    r"\b\d{1,2}\s+(?:يناير|فبراير|مارس|ابريل|أبريل|مايو|يونيو|يوليو|اغسطس|أغسطس|سبتمبر|اكتوبر|أكتوبر|نوفمبر|ديسمبر)\s+\d{4}\b",
+]
+
+PARTY_HINTS = [
+    r"(?:Party|Company|Corporation|LLC|LTD|Inc\.?|Provider|Client|Customer)",
+    r"(?:الطرف|الشركه|شركة|المؤسسه|مؤسسه|مزود الخدمه|العميل|المتعهد|المتعاقد)",
+]
+
+CLAUSE_HEADINGS = [
+    r"^\s*(?:Clause|Article|Section)\s+\d+[:.\- ]",
+    r"^\s*(?:الماده|البند)\s+\d+[:.\- ]",
+    r"^\s*\d+[\).\-\u061F]\s+",
+]
+
+def extract_dates(text: str) -> List[str]:
+    dates = set()
+    for pat in DATE_PATTERNS:
+        for m in re.findall(pat, text, flags=re.IGNORECASE):
+            dates.add(m.strip())
+    return sorted(dates)
+
+def extract_parties(text: str, max_len: int = 120) -> List[str]:
+    lines = text.splitlines()
+    hits = []
+    party_regex = re.compile("|".join(PARTY_HINTS), flags=re.IGNORECASE)
+    for ln in lines:
+        if party_regex.search(ln):
+            s = re.sub(r"\s+", " ", ln).strip()
+            if 5 <= len(s) <= max_len:
+                hits.append(s)
+    # Keep unique order
+    seen = set(); out = []
+    for h in hits:
+        key = normalize_ar(h.lower())
+        if key not in seen:
+            seen.add(key); out.append(h)
+    return out[:10]
+
+def extract_clauses(text: str) -> List[str]:
+    out = []
+    pat = re.compile("|".join(CLAUSE_HEADINGS), flags=re.IGNORECASE | re.MULTILINE)
+    idxs = [m.start() for m in pat.finditer(text)]
+    idxs.append(len(text))
+    for i in range(len(idxs)-1):
+        chunk = text[idxs[i]:idxs[i+1]].strip()
+        if len(chunk.split()) >= 3:
+            out.append(chunk)
+    # fallback: if none detected, split by double newlines
+    if not out:
+        out = [blk.strip() for blk in re.split(r"\n{2,}", text) if len(blk.split()) > 3]
+    return out[:20]
+
+def tokenize_for_keywords(text: str) -> List[str]:
+    # simple sentence/word split, remove punctuation, numbers
+    text_norm = normalize_ar(text.lower())
+    text_norm = re.sub(r"[^\w\s]", " ", text_norm, flags=re.UNICODE)
+    text_norm = re.sub(r"\d+", " ", text_norm)
+    tokens = [t for t in text_norm.split() if len(t) > 2]
+    return tokens
+
+def top_keywords(text: str, k: int = 15) -> List[Tuple[str, int]]:
+    toks = tokenize_for_keywords(text)
+    def is_stop(w: str) -> bool:
+        # decide if Arabic or English-ish
+        if re.search(r"[a-z]", w):
+            return w in EN_STOP
+        else:
+            return normalize_ar(w) in AR_STOP
+    toks = [t for t in toks if not is_stop(t)]
+    freq = Counter(toks)
+    return freq.most_common(k)
+
+def split_sentences(text: str) -> List[str]:
+    # Split on sentence punctuation (English + Arabic)
+    parts = re.split(r"(?<=[\.\!\?؟])\s+|\n+", text)
+    # clean
+    return [re.sub(r"\s+", " ", s).strip() for s in parts if len(s.strip()) > 0]
+
+def summarize(text: str, max_sentences: int = 4) -> List[str]:
+    sents = split_sentences(text)
+    if not sents:
+        return []
+    kw = dict(top_keywords(text, k=30))
+    if not kw:
+        return sents[:max_sentences]
+    scores = []
+    for s in sents:
+        toks = tokenize_for_keywords(s)
+        score = sum(kw.get(t, 0) for t in toks)
+        # prefer mid-length sentences
+        length_penalty = abs(len(s.split()) - 20) / 20.0
+        score -= length_penalty
+        scores.append((score, s))
+    scores.sort(key=lambda x: x[0], reverse=True)
+    picked = []
+    used = set()
+    for _, s in scores:
+        key = s[:40]
+        if key not in used:
+            picked.append(s); used.add(key)
+        if len(picked) >= max_sentences:
+            break
+    return picked
+
+# ---------------------------
+# Report
+# ---------------------------
+def make_markdown_report(src_path: Path, text: str, dates: List[str],
+                         parties: List[str], clauses: List[str],
+                         keywords: List[Tuple[str,int]], summary_sents: List[str]) -> str:
+    md = []
+    md.append(f"# Legal Document Report\n")
+    md.append(f"**Source file:** `{src_path.name}`\n")
+    md.append("---\n")
+    if dates:
+        md.append("## 📅 Dates\n")
+        for d in dates:
+            md.append(f"- {d}")
+        md.append("")
+    if parties:
+        md.append("## 👥 Parties (heuristic)\n")
+        for p in parties:
+            md.append(f"- {p}")
+        md.append("")
+    if keywords:
+        md.append("## 🔑 Top Keywords\n")
+        md.append("| Keyword | Count |\n|---|---|")
+        for w,c in keywords:
+            md.append(f"| {w} | {c} |")
+        md.append("")
+    if summary_sents:
+        md.append("## 📝 Summary\n")
+        for s in summary_sents:
+            md.append(f"- {s}")
+        md.append("")
+    if clauses:
+        md.append("## 📄 Detected Clauses / Sections (first 10)\n")
+        for i, cl in enumerate(clauses[:10], 1):
+            md.append(f"**[{i}]** {cl}\n")
+    return "\n".join(md)
+
+# ---------------------------
+# CLI
+# ---------------------------
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Legal Document Analyzer (TXT/PDF) — dates, parties, clauses, keywords, summary",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    p.add_argument("--infile", "-i", required=True, help="Path to .txt or .pdf")
+    p.add_argument("--topk", type=int, default=15, help="Top keywords to return")
+    p.add_argument("--summary", type=int, default=4, help="Number of summary sentences")
+    p.add_argument("--out", help="Optional path to write a Markdown report")
+    p.add_argument("--json", help="Optional path to write a JSON result")
+    return p.parse_args(argv)
+
+def main():
+    args = parse_args()
+    src = Path(args.infile)
+    if not src.exists():
+        print(f"❌ File not found: {src}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        text = read_text(src)
+    except Exception as e:
+        print(f"❌ Failed to read file: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    dates = extract_dates(text)
+    parties = extract_parties(text)
+    clauses = extract_clauses(text)
+    keywords = top_keywords(text, k=args.topk)
+    summary_sents = summarize(text, max_sentences=args.summary)
+
+    result = {
+        "file": src.name,
+        "dates": dates,
+        "parties": parties,
+        "clauses_count": len(clauses),
+        "keywords": keywords,
+        "summary": summary_sents,
+    }
+
+    # Optional outputs
+    if args.out:
+        report_md = make_markdown_report(src, text, dates, parties, clauses, keywords, summary_sents)
+        Path(args.out).write_text(report_md, encoding="utf-8")
+        print(f"✅ Markdown report saved to: {args.out}")
+
+    if args.json:
+        Path(args.json).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"✅ JSON saved to: {args.json}")
+
+    # Console preview
+    print("\n=== Quick Preview ===")
+    print(f"Dates: {dates[:10]}")
+    print(f"Parties (up to 10): {parties[:10]}")
+    print(f"Top keywords: {keywords[:10]}")
+    print("Summary:")
+    for s in summary_sents:
+        print(f"- {s}")
+
+if __name__ == "__main__":
+    main()
